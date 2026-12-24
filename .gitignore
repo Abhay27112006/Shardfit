@@ -13,6 +13,7 @@ baseline/llama.cpp/
 
 # Downloaded models (large binary files)
 baseline/models/*.gguf
+models/
 
 # Benchmark results (kept - Phase 0 deliverable data)
 

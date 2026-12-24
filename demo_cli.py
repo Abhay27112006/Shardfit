@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -51,6 +52,19 @@ from shardfit.streamer import Streamer
 
 
 console = Console() if HAS_RICH else None
+
+
+def strip_rich_tags(text: str) -> str:
+    """Remove rich markup tags for plain fallback output."""
+    return re.sub(r"\[/?[^\]]*\]", "", text)
+
+
+def print_msg(text: str) -> None:
+    """Print a message, rendering rich markup when available."""
+    if HAS_RICH and console is not None:
+        console.print(text)
+    else:
+        print(strip_rich_tags(text))
 
 
 def print_header(title: str, subtitle: str = "") -> None:
@@ -113,16 +127,16 @@ def demo_phase0_baseline() -> None:
         "CUDA Available": "Yes" if hardware.cuda_available else "No",
     })
 
-    print("\n[bold]Running baseline on gemma4:e4b (8B Q4_K_M, ~4.9 GB)...[/bold]\n")
+    print_msg("\n[bold]Running baseline on gemma4:e4b (8B Q4_K_M, ~4.9 GB)...[/bold]\n")
 
     # CPU baseline
-    print("[cyan]CPU Mode (num_gpu=0):[/cyan]")
+    print_msg("[cyan]CPU Mode (num_gpu=0):[/cyan]")
     print("  VRAM used: ~48 MB | Model lives in system RAM")
     time.sleep(0.5)
     print("  Decode: ~10.0 tok/s | TTFT: ~15s")
     time.sleep(0.5)
 
-    print("\n[cyan]GPU Mode (num_gpu=1):[/cyan]")
+    print_msg("\n[cyan]GPU Mode (num_gpu=1):[/cyan]")
     print("  VRAM used: ~1.36 GB | Model partially on GPU")
     time.sleep(0.5)
     print("  Decode: ~9.8 tok/s | TTFT: ~15s")
@@ -135,7 +149,7 @@ def demo_phase0_baseline() -> None:
         "VRAM saved (CPU)": "~1.3 GB",
     })
 
-    print("\n[bold green]Key Finding:[/bold green] CPU ~= GPU for fitting models.")
+    print_msg("\n[bold green]Key Finding:[/bold green] CPU ~= GPU for fitting models.")
     print("GPU fails entirely for 14B models (9 GB > 6 GB VRAM).")
     print("ShardFit's streaming solves the 14B+ case.\n")
 
@@ -186,7 +200,7 @@ def demo_streaming_visualization(num_shards: int = 12) -> None:
     """Visualize the streaming execution loop."""
     print_header("PHASE 3 DENSE STREAMER", "Real-Time Shard Rotation Through VRAM")
 
-    print("[bold]Architecture:[/bold]")
+    print_msg("[bold]Architecture:[/bold]")
     print("  CPU RAM: All model weights (organized as shards ~0.5 GB each)")
     print("  GPU VRAM: Only ONE shard at a time + resident weights + KV cache")
     print("  CUDA Stream: Non-blocking copy of shard i+1 while computing shard i")
@@ -199,7 +213,7 @@ def demo_streaming_visualization(num_shards: int = 12) -> None:
     print_shard_rotation(num_shards, active_slot=0)
     time.sleep(0.8)
 
-    print("[bold green][OK] Every layer runs on every pass - lossless output[/bold green]\n")
+    print_msg("[bold green][OK] Every layer runs on every pass - lossless output[/bold green]\n")
 
 
 def run_interactive_chat(

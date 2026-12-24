@@ -24,6 +24,7 @@ class KVCacheConfig:
     num_heads: int
     head_dim: int
     max_context_len: int
+    num_kv_heads: int = None  # For GQA: k/v heads (defaults to num_heads)
     dtype: torch.dtype = torch.float16
     device: str = "cuda"
 
@@ -51,12 +52,15 @@ class KVCache:
         self.config = config
         self.stats = KVCacheStats()
 
+        # For GQA, k/v may have fewer heads than q
+        num_kv = config.num_kv_heads if config.num_kv_heads is not None else config.num_heads
+
         # Pre-allocate K and V for all layers
-        # Shape: (num_layers, max_context_len, num_heads, head_dim)
+        # Shape: (num_layers, max_context_len, num_kv_heads, head_dim)
         k_shape = (
             config.num_layers,
             config.max_context_len,
-            config.num_heads,
+            num_kv,
             config.head_dim,
         )
         v_shape = k_shape
@@ -71,7 +75,7 @@ class KVCache:
         self.context_len = 0
 
         # Calculate memory usage
-        total_elements = config.num_layers * config.max_context_len * config.num_heads * config.head_dim
+        total_elements = config.num_layers * config.max_context_len * num_kv * config.head_dim
         self.stats.total_memory_mb = (total_elements * 2 * element_size) / (1024 ** 2)  # K + V
 
     def reset(self) -> None:
@@ -97,10 +101,13 @@ class KVCache:
             start_pos: Starting position in the cache
         """
         # Remove batch dimension if present (assume batch=1 for streaming)
+        # Keys/values come as (batch, num_heads, seq_len, head_dim) after
+        # transpose in the engine; squeeze batch -> (num_heads, seq_len, head_dim),
+        # then transpose to (seq_len, num_heads, head_dim) for cache layout.
         if keys.dim() == 4:
-            keys = keys.squeeze(0)
+            keys = keys.squeeze(0).transpose(0, 1)
         if values.dim() == 4:
-            values = values.squeeze(0)
+            values = values.squeeze(0).transpose(0, 1)
 
         seq_len = keys.shape[0]
         end_pos = start_pos + seq_len
@@ -123,7 +130,7 @@ class KVCache:
         """Retrieve keys and values up to end_pos for a layer.
 
         Returns:
-            (keys, values) each of shape (batch, end_pos, num_heads, head_dim)
+            (keys, values) each of shape (end_pos, num_kv_heads, head_dim)
         """
         self.stats.reads += 1
         return (

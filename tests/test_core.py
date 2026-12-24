@@ -213,9 +213,10 @@ def test_kv_cache():
     cache = KVCache(config)
 
     # Store keys/values for layer 0
+    # Engine passes keys as (batch, num_heads, seq_len, head_dim)
     batch, seq_len, heads, dim = 1, 16, 8, 64
-    keys = torch.randn(batch, seq_len, heads, dim)
-    values = torch.randn(batch, seq_len, heads, dim)
+    keys = torch.randn(batch, heads, seq_len, dim)
+    values = torch.randn(batch, heads, seq_len, dim)
 
     cache.store(0, keys, values, start_pos=0)
 
@@ -226,8 +227,8 @@ def test_kv_cache():
     assert cache.context_len == seq_len
 
     # Store more at offset
-    keys2 = torch.randn(batch, 8, heads, dim)
-    values2 = torch.randn(batch, 8, heads, dim)
+    keys2 = torch.randn(batch, heads, 8, dim)
+    values2 = torch.randn(batch, heads, 8, dim)
     cache.store(0, keys2, values2, start_pos=seq_len)
     assert cache.context_len == 24
 

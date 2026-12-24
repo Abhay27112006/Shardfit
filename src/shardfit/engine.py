@@ -214,13 +214,23 @@ class ShardFitEngine:
                                        getattr(config, "n_embd", 4096))
             self.num_heads = getattr(config, "num_attention_heads",
                                      getattr(config, "n_head", 32))
-            self.head_dim = self.hidden_size // self.num_heads
+            self.num_kv_heads = getattr(config, "num_key_value_heads",
+                                        self.num_heads)
+            self.head_dim = getattr(config, "head_dim",
+                                    self.hidden_size // self.num_heads)
             self.vocab_size = getattr(config, "vocab_size", 32000)
 
-            # We still need a model instance for fallback forward passes
-            self.model = AutoModelForCausalLM.from_config(config)
+            # We still need a model instance for fallback forward passes.
+            # Load pretrained weights (not random) so fallbacks produce real text.
+            # Keep on CPU — disk-backed streaming loads shards from disk on demand.
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.model_path,
+                torch_dtype=dtype,
+                low_cpu_mem_usage=True,
+            )
             self.model.eval()
-            self.model.to(self.backend.device)
+            # Do NOT move to GPU — model may be larger than VRAM.
+            # Resident weights and streamed shards are loaded from disk separately.
 
             # Load resident weights to GPU from disk
             self.resident_gpu_weights = self.disk_loader.load_resident_to_gpu(
@@ -274,6 +284,7 @@ class ShardFitEngine:
             KVCacheConfig(
                 num_layers=self.num_layers,
                 num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
                 head_dim=self.head_dim,
                 max_context_len=self.max_context_len,
                 dtype=dtype,
@@ -307,6 +318,8 @@ class ShardFitEngine:
                                    getattr(config, "n_embd", 4096))
         self.num_heads = getattr(config, "num_attention_heads",
                                  getattr(config, "n_head", 32))
+        self.num_kv_heads = getattr(config, "num_key_value_heads",
+                                    self.num_heads)
         self.head_dim = self.hidden_size // self.num_heads
         self.vocab_size = getattr(config, "vocab_size", 32000)
 
@@ -465,6 +478,13 @@ class ShardFitEngine:
         if config.seed is not None:
             torch.manual_seed(config.seed)
 
+        dtype = torch.float16 if self.backend.supports_cuda() else torch.float32
+
+        # If model weights don't match Llama-style sharded format,
+        # fall back to native transformers generation for correct output.
+        if self._model_uses_native_forward():
+            return self._generate_native(prompt, config)
+
         # Encode input
         inputs = self.tokenizer(
             prompt, return_tensors="pt", return_attention_mask=True
@@ -475,7 +495,7 @@ class ShardFitEngine:
             attention_mask = attention_mask.to(self.backend.device)
             # SDPA requires float/bool mask, not int64
             if attention_mask.dtype == torch.int64:
-                attention_mask = attention_mask.to(dtype=torch.float16)
+                attention_mask = attention_mask.to(dtype=dtype)
 
         input_token_count = input_ids.shape[1]
         generated_ids = input_ids.clone()
@@ -491,15 +511,20 @@ class ShardFitEngine:
             if step == 0:
                 step_input_ids = generated_ids
                 step_attention_mask = attention_mask
+                # Prompt starts at KV cache position 0
+                kv_start_pos = 0
             else:
                 step_input_ids = generated_ids[:, -1:]
                 step_attention_mask = None
+                # New token goes right after all previously processed tokens
+                kv_start_pos = input_token_count + (step - 1)
 
             # Forward pass through shards (streaming)
             logits = self._forward_sharded(
                 step_input_ids,
                 step_attention_mask,
                 step,
+                kv_start_pos=kv_start_pos,
             )
 
             forward_time = time.perf_counter() - total_start
@@ -549,11 +574,122 @@ class ShardFitEngine:
 
         return result
 
+    def _model_uses_native_forward(self) -> bool:
+        """Check if model weights use non-Llama-style key names.
+
+        The sharded forward pass expects Llama-style keys
+        (self_attn.q_proj, input_layernorm, etc.). Models like GPT-2 use
+        different naming (c_attn, ln_1, etc.) and won't produce correct
+        output through the sharded path. Return True to use native forward.
+        """
+        if self.sharded_weights is not None:
+            for name in self.sharded_weights.param_to_shard:
+                if "self_attn.q_proj" in name or "model.layers" in name:
+                    # Llama-style keys found — but check for architectures
+                    # our sharded path doesn't support (e.g. Phi's custom
+                    # rotary embeddings, Mamba, etc.)
+                    if self._model_family_needs_native():
+                        return True
+                    return False
+            return True  # No Llama-style keys found
+        if self.model is not None:
+            for name in self.model.state_dict().keys():
+                if "self_attn.q_proj" in name or "model.layers" in name:
+                    if self._model_family_needs_native():
+                        return True
+                    return False
+            return True
+        return False
+
+    def _model_family_needs_native(self) -> bool:
+        """Return True if model family needs native forward (not sharded).
+
+        Some Llama-style models use custom attention/rotary implementations
+        that our simple sharded forward pass doesn't support.
+        """
+        if self.model is None:
+            return False
+        model_class = self.model.__class__.__name__
+        # Phi models use custom rotary embeddings in native layers
+        if "Phi" in model_class or "phi" in model_class.lower():
+            return True
+        # Add other families here as needed
+        return False
+
+    def _generate_native(
+        self,
+        prompt: str,
+        config: Optional[GenerationConfig] = None,
+    ) -> GenerationResult:
+        """Fallback: use transformers native generate() for non-Llama models.
+
+        Produces correct output but does not demonstrate shard streaming.
+        """
+        import time as _time
+
+        config = config or GenerationConfig()
+        if config.seed is not None:
+            torch.manual_seed(config.seed)
+
+        inputs = self.tokenizer(
+            prompt, return_tensors="pt", return_attention_mask=True
+        )
+        input_ids = inputs["input_ids"].to(self.backend.device)
+        attention_mask = inputs.get("attention_mask")
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(self.backend.device)
+
+        input_token_count = input_ids.shape[1]
+        total_start = _time.perf_counter()
+
+        # Native generate handles KV cache, sampling, EOS internally
+        gen_kwargs = dict(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            max_new_tokens=config.max_new_tokens,
+            do_sample=config.do_sample,
+            top_p=config.top_p,
+            top_k=config.top_k,
+            eos_token_id=self.tokenizer.eos_token_id,
+            pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
+        )
+        if config.do_sample and config.temperature > 0:
+            gen_kwargs["temperature"] = config.temperature
+
+        output_ids = self.model.generate(**gen_kwargs)
+
+        total_time = _time.perf_counter() - total_start
+        output_tokens = output_ids.shape[1] - input_token_count
+        tok_s = output_tokens / total_time if total_time > 0 else 0
+
+        generated_text = self.tokenizer.decode(
+            output_ids[0, input_token_count:], skip_special_tokens=True
+        )
+
+        result = GenerationResult(
+            input_text=prompt,
+            generated_text=generated_text,
+            input_tokens=input_token_count,
+            output_tokens=output_tokens,
+            total_time_s=total_time,
+            tok_s=tok_s,
+            ttft_s=total_time,
+            backend="cuda" if self.backend.supports_cuda() else "cpu",
+            model=self.model_path,
+            lossless=True,
+        )
+
+        print(f"[ShardFit] Generated {output_tokens} tokens in "
+              f"{total_time:.2f}s ({tok_s:.2f} tok/s), TTFT={total_time:.2f}s")
+        print(f"[ShardFit] [native forward] (non-Llama architecture)")
+        return result
+
     def _forward_sharded(
         self,
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor],
         step: int,
+        kv_start_pos: int = 0,
     ) -> torch.Tensor:
         """Forward pass executing transformer layers shard-by-shard.
 
@@ -607,7 +743,7 @@ class ShardFitEngine:
             # Run layers in this shard
             hidden = self._run_shard_layers(
                 shard, hidden, position_ids, attention_mask,
-                shard_weights, step
+                shard_weights, step, kv_start_pos=kv_start_pos,
             )
 
             # Synchronize before releasing slot (ensure compute done)
@@ -647,6 +783,7 @@ class ShardFitEngine:
         attention_mask: Optional[torch.Tensor],
         shard_weights: Dict[str, torch.Tensor],
         step: int,
+        kv_start_pos: int = 0,
     ) -> torch.Tensor:
         """Run all layers in a shard on the hidden states.
 
@@ -665,7 +802,7 @@ class ShardFitEngine:
             # Run this layer using shard weights (streamed to GPU)
             hidden = self._run_single_layer(
                 layer_idx, hidden, position_ids, attention_mask,
-                shard_weights, step
+                shard_weights, step, kv_start_pos=kv_start_pos,
             )
             layer_count += 1
 
@@ -679,6 +816,7 @@ class ShardFitEngine:
         attention_mask: Optional[torch.Tensor],
         shard_weights: Dict[str, torch.Tensor],
         step: int,
+        kv_start_pos: int = 0,
     ) -> torch.Tensor:
         """Run a single transformer layer with KV cache using shard weights.
 
@@ -695,13 +833,24 @@ class ShardFitEngine:
         device = self.backend.device
         dtype = torch.float16 if self.backend.supports_cuda() else torch.float32
 
-        # Determine weight prefix for this layer
-        prefix = f"model.layers.{layer_idx}."
+        # Detect weight prefix for this layer based on actual shard keys.
+        # Supports Llama-style (model.layers.X / layers.X) and GPT-2-style (h.X).
+        prefix = None
+        for cand_prefix in (f"model.layers.{layer_idx}.", f"layers.{layer_idx}.", f"h.{layer_idx}."):
+            if any(k.startswith(cand_prefix) for k in shard_weights.keys()):
+                prefix = cand_prefix
+                break
+        if prefix is None:
+            # No shard weights for this layer — use model directly
+            layer_module = self._get_layer_module(layer_idx)
+            return layer_module(hidden, position_ids=position_ids,
+                                attention_mask=attention_mask)
 
         # Collect all weights for this layer from shard
         layer_weight_keys = [k for k in shard_weights.keys()
                              if f"layers.{layer_idx}." in k
-                             or f"model.layers.{layer_idx}." in k]
+                             or f"model.layers.{layer_idx}." in k
+                             or f"h.{layer_idx}." in k]
 
         if not layer_weight_keys:
             # No shard weights for this layer — use model directly
@@ -732,17 +881,27 @@ class ShardFitEngine:
             k = torch.nn.functional.linear(hidden_norm, k_weight.to(device))
             v = torch.nn.functional.linear(hidden_norm, v_weight.to(device))
 
-            # Reshape for multi-head attention
+            # Reshape for multi-head attention (GQA: k/v may have fewer heads)
             batch, seq_len, _ = q.shape
             q = q.view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-            k = k.view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-            v = v.view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k.view(batch, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v = v.view(batch, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
             # Store in KV cache (resident)
-            self.kv_cache.store(layer_idx, k, v, start_pos=0)
+            self.kv_cache.store(layer_idx, k, v, start_pos=kv_start_pos)
 
             # Retrieve full cache up to current position
-            k_cache, v_cache = self.kv_cache.get(layer_idx, seq_len)
+            total_ctx_len = kv_start_pos + seq_len
+            k_cache, v_cache = self.kv_cache.get(layer_idx, total_ctx_len)
+            # Add batch dim and transpose to (batch, heads, seq, head_dim) for SDPA
+            k_cache = k_cache.unsqueeze(0).transpose(1, 2)
+            v_cache = v_cache.unsqueeze(0).transpose(1, 2)
+
+            # GQA: expand k/v heads to match q heads (repeat_interleave)
+            if k_cache.shape[1] != q.shape[1]:
+                rep = q.shape[1] // k_cache.shape[1]
+                k_cache = k_cache.repeat_interleave(rep, dim=1)
+                v_cache = v_cache.repeat_interleave(rep, dim=1)
 
             # Attention
             attn_output = torch.nn.functional.scaled_dot_product_attention(
@@ -874,12 +1033,27 @@ class ShardFitEngine:
         name: str,
         shard_weights: Dict[str, torch.Tensor],
     ) -> Optional[torch.Tensor]:
-        """Get a weight by name, trying multiple key formats."""
+        """Get a weight by name, trying multiple key formats.
+
+        Supports Llama-style (model.layers.X / layers.X) and
+        GPT-2-style (h.X) key prefixes.
+        """
         if name in shard_weights:
             return shard_weights[name]
+        # Try Llama-style alt: model.layers.X -> layers.X
         alt = name.replace("model.layers.", "layers.")
         if alt in shard_weights:
             return shard_weights[alt]
+        # Try GPT-2-style: model.layers.X -> h.X
+        alt2 = name.replace("model.layers.", "h.")
+        if alt2 in shard_weights:
+            return shard_weights[alt2]
+        # Try reverse: layers.X / h.X -> model.layers.X
+        for prefix in ("layers.", "h."):
+            if name.startswith(prefix):
+                alt3 = "model.layers." + name[len(prefix):]
+                if alt3 in shard_weights:
+                    return shard_weights[alt3]
         return None
 
     def _get_layer_module(self, layer_idx: int):
