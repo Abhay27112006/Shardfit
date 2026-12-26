@@ -6,3 +6,4 @@ pyyaml>=6.0
 tqdm>=4.65.0
 colorama>=0.4.6   # Windows terminal colors
 rich>=13.0.0      # Rich CLI output
+llama-cpp-python>=0.3.0  # GGUF model backend (option 1 path; split GGUF support)

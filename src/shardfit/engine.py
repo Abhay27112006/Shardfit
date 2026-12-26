@@ -143,6 +143,11 @@ class ShardFitEngine:
         self.disk_loader: Optional[DiskWeightLoader] = None
         self.resident_gpu_weights: Dict[str, torch.Tensor] = {}
 
+        # GGUF / llama.cpp backend (used when model_path is a .gguf file
+        # or a directory of .gguf split shards; llama.cpp loads splits natively)
+        self.llama_model = None
+        self._is_gguf = self._is_gguf_model_path(model_path)
+
         self._loaded = False
 
         # CUDA compute stream (separate from copy stream in streamer)
@@ -159,6 +164,158 @@ class ShardFitEngine:
               f"{self.budget.resident_budget_gb} GB resident, "
               f"{self.budget.num_slots} slots x {self.budget.slot_size_gb} GB")
         print(f"  CUDA streams: {'enabled' if self._supports_cuda_streams else 'disabled'}")
+
+    @staticmethod
+    def _is_gguf_model_path(model_path: str) -> bool:
+        """Return True if model_path is a GGUF file or a directory of GGUF files."""
+        if os.path.isdir(model_path):
+            try:
+                return any(f.lower().endswith(".gguf")
+                           for f in os.listdir(model_path))
+            except OSError:
+                return False
+        return str(model_path).lower().endswith(".gguf")
+
+    def _resolve_gguf_first_file(self) -> str:
+        """Resolve the first file to hand to llama.cpp.
+
+        For split GGUFs, llama.cpp auto-loads sibling parts when given the
+        first shard (e.g. ``...-00001-of-00003.gguf``).
+        """
+        path = self.model_path
+        if os.path.isdir(path):
+            files = sorted(f for f in os.listdir(path)
+                           if f.lower().endswith(".gguf"))
+            if not files:
+                raise FileNotFoundError(
+                    f"No .gguf files found in directory: {path}")
+            for name in files:
+                if "00001-of-" in name:
+                    return os.path.join(path, name)
+            return os.path.join(path, files[0])
+        return path
+
+    def _load_model_gguf(self, dtype) -> None:
+        """Load a GGUF model via llama.cpp (correct Q4_K_M/MoE execution).
+
+        The manual sharded forward pass only understands transformers-style
+        weights; GGUF models (including split files larger than RAM/VRAM)
+        are mmap-streamed by llama.cpp instead. ShardFit's disk manifest is
+        still built (and cached) for shard statistics/planning display.
+        """
+        try:
+            from llama_cpp import Llama
+        except ImportError as e:
+            raise ImportError(
+                "llama-cpp-python is required for GGUF models. "
+                "Install with: pip install llama-cpp-python"
+            ) from e
+
+        first_file = self._resolve_gguf_first_file()
+        print(f"[ShardFit] GGUF model detected — using llama.cpp backend")
+        print(f"  First shard: {first_file}")
+
+        # Build/cache ShardFit shard manifest for stats (non-fatal if it fails).
+        # llama.cpp remains the execution engine regardless of manifest success.
+        actual_gb = None
+        try:
+            self.disk_loader = DiskWeightLoader(
+                first_file, dtype=dtype, device="cpu")
+            self.disk_manifest = self.disk_loader.load_manifest(
+                slot_size_gb=self.budget.slot_size_gb)
+            # Manifest total is an FP16 estimate; report true on-disk size.
+            import re as _re
+            m = _re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$",
+                          first_file, _re.IGNORECASE)
+            if m:
+                prefix, _, total_str = m.groups()
+                parts = [f"{prefix}-{i:05d}-of-{int(total_str):05d}.gguf"
+                         for i in range(1, int(total_str) + 1)]
+            else:
+                parts = [first_file]
+            actual_gb = sum(os.path.getsize(p) for p in parts
+                            if os.path.exists(p)) / (1024 ** 3)
+            self.disk_manifest.total_size_gb = actual_gb
+            self.shards = self.disk_manifest.shards
+            print(f"[ShardFit] Shard manifest: {len(self.shards)} shards, "
+                  f"{actual_gb:.2f} GB on disk")
+        except Exception as e:
+            print(f"[ShardFit] Shard manifest scan skipped: {e}")
+
+        # n_gpu_layers=0: reliable mmap streaming on CPU. Partial GPU offload
+        # for MoE GGUFs is a llama.cpp flag at load time and is intentionally
+        # not enabled here (correctness first; see README Phase 0 notes).
+        #
+        # llama-cpp-python's bundled libllama defaults use_extra_bufts=True
+        # (CPU_REPACK weight repacking), which allocates a RAM buffer
+        # proportional to model size and fails for models larger than RAM
+        # (verified on the 132 GB Qwen3-235B GGUF: 110 GB alloc failure).
+        # Disable repacking during construction so tensors stay mmap-backed.
+        # Llama.__init__ does not expose use_extra_bufts, so patch
+        # llama_model_default_params for the duration of the constructor.
+        from llama_cpp import llama_cpp as _bindings
+        _orig_default_params = _bindings.llama_model_default_params
+
+        def _default_params_no_repack():
+            params = _orig_default_params()
+            params.use_extra_bufts = False
+            return params
+
+        _bindings.llama_model_default_params = _default_params_no_repack
+        _llama_mod = None
+        _orig_llama_mod_default = None
+        try:
+            import llama_cpp.llama as _llama_mod
+            if hasattr(_llama_mod, "llama_model_default_params"):
+                _orig_llama_mod_default = _llama_mod.llama_model_default_params
+                _llama_mod.llama_model_default_params = _default_params_no_repack
+        except Exception:
+            _llama_mod = None
+        try:
+            self.llama_model = Llama(
+                model_path=first_file,
+                n_ctx=self.max_context_len,
+                n_gpu_layers=0,
+                mmap=True,
+                verbose=False,
+            )
+        finally:
+            _bindings.llama_model_default_params = _orig_default_params
+            if _llama_mod is not None and _orig_llama_mod_default is not None:
+                _llama_mod.llama_model_default_params = _orig_llama_mod_default
+
+        # Best-effort architecture discovery from GGUF metadata
+        # (llama_cpp exposes `metadata` as a property in 0.3.x; older
+        # versions expose it as a method — handle both)
+        try:
+            md = self.llama_model.metadata
+            if callable(md):
+                md = md()
+            md = md or {}
+            arch = md.get("general.architecture", "")
+            if arch:
+                self.num_layers = int(md.get(f"{arch}.block_count", 0) or 0)
+                self.hidden_size = int(md.get(f"{arch}.embedding_length", 0) or 0)
+                self.num_heads = int(md.get(f"{arch}.attention.head_count", 0) or 0)
+                self.num_kv_heads = int(
+                    md.get(f"{arch}.attention.head_count_kv", self.num_heads)
+                    or self.num_heads)
+                self.head_dim = int(md.get(
+                    f"{arch}.attention.key_length",
+                    (self.hidden_size // self.num_heads) if self.num_heads else 0) or 0)
+                self.vocab_size = int(md.get(f"{arch}.vocab_size", 0) or 0)
+        except Exception:
+            pass
+
+        self._loaded = True
+        size_str = f" ({actual_gb:.2f} GB on disk)" if actual_gb else ""
+        print(f"[ShardFit] GGUF model loaded via llama.cpp{size_str}")
+        if self.num_layers:
+            print(f"[ShardFit] Architecture: {self.num_layers} layers, "
+                  f"{self.num_heads} heads, kv_heads={self.num_kv_heads}, "
+                  f"hidden={self.hidden_size}")
+        print("[ShardFit] Note: generation is llama.cpp mmap streaming — "
+              "correct output, expect slow tok/s for very large models")
 
     def load_model(self) -> None:
         """Load model, create shards, initialize KV cache.
@@ -185,6 +342,12 @@ class ShardFitEngine:
             )
 
         dtype = torch.float16 if self.backend.supports_cuda() else torch.float32
+
+        # GGUF models cannot go through transformers/tokenizer loading —
+        # route them to the llama.cpp backend instead.
+        if self._is_gguf:
+            self._load_model_gguf(dtype)
+            return
 
         # Load tokenizer (small, always in RAM)
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
@@ -478,6 +641,10 @@ class ShardFitEngine:
         if config.seed is not None:
             torch.manual_seed(config.seed)
 
+        # GGUF models are executed by llama.cpp, not the sharded forward pass.
+        if self.llama_model is not None:
+            return self._generate_llama_cpp(prompt, config)
+
         dtype = torch.float16 if self.backend.supports_cuda() else torch.float32
 
         # If model weights don't match Llama-style sharded format,
@@ -682,6 +849,61 @@ class ShardFitEngine:
         print(f"[ShardFit] Generated {output_tokens} tokens in "
               f"{total_time:.2f}s ({tok_s:.2f} tok/s), TTFT={total_time:.2f}s")
         print(f"[ShardFit] [native forward] (non-Llama architecture)")
+        return result
+
+    def _generate_llama_cpp(
+        self,
+        prompt: str,
+        config: GenerationConfig,
+    ) -> GenerationResult:
+        """Generate via llama.cpp for GGUF models (split files supported).
+
+        Non-streaming call: ttft_s is end-to-end time (llama.cpp does not
+        expose a first-token callback through this simple API).
+        """
+        print(f"[ShardFit] Generating up to {config.max_new_tokens} tokens "
+              f"via llama.cpp...")
+        start = time.perf_counter()
+
+        out = self.llama_model(
+            prompt,
+            max_tokens=config.max_new_tokens,
+            temperature=config.temperature if config.do_sample else 0.0,
+            top_p=config.top_p if config.do_sample else 1.0,
+            top_k=config.top_k if config.do_sample else 0,
+            echo=False,
+        )
+
+        elapsed = time.perf_counter() - start
+        choices = out.get("choices", []) if isinstance(out, dict) else []
+        generated_text = choices[0].get("text", "") if choices else ""
+        usage = out.get("usage", {}) if isinstance(out, dict) else {}
+
+        output_tokens = int(usage.get("completion_tokens", 0) or 0)
+        if output_tokens == 0 and generated_text:
+            try:
+                output_tokens = len(self.llama_model.tokenize(
+                    generated_text.encode("utf-8")))
+            except Exception:
+                output_tokens = 0
+        input_tokens = int(usage.get("prompt_tokens", 0) or 0)
+
+        tok_s = output_tokens / elapsed if elapsed > 0 else 0.0
+        result = GenerationResult(
+            input_text=prompt,
+            generated_text=generated_text,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_time_s=elapsed,
+            tok_s=tok_s,
+            ttft_s=elapsed,
+            backend="llama.cpp-cpu",
+            model=self.model_path,
+            lossless=True,
+        )
+        print(f"[ShardFit] Generated {output_tokens} tokens in "
+              f"{elapsed:.2f}s ({tok_s:.2f} tok/s)")
+        print("[ShardFit] [llama.cpp GGUF backend]")
         return result
 
     def _forward_sharded(
@@ -1141,4 +1363,7 @@ class ShardFitEngine:
         }
         if self.expert_cache:
             mem["moe_cache"] = self.expert_cache.get_stats()
+        if self.llama_model is not None:
+            mem["llama_cpp"] = True
+            mem["gguf_first_file"] = self._resolve_gguf_first_file()
         return mem

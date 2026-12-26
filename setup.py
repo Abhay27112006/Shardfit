@@ -22,6 +22,7 @@ setup(
             "shardfit-profiler=shardfit.profiler:main",
             "shardfit-planner=shardfit.planner:main",
             "shardfit-chat=shardfit.cli.chat:main",
+            "shardfit-launch=shardfit.cli.launcher:main",
         ],
     },
     classifiers=[

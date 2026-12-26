@@ -121,6 +121,25 @@ python -m shardfit.cli.chat --model models/llama-3.1-8b-Q4_K_M.gguf --backend cu
 python3 -m shardfit.cli.chat --model models/llama-3.1-8b-Q4_K_M --backend cpu
 ```
 
+### Model launcher (terminal UI)
+
+Scan this computer for models (single/split GGUF files, Hugging Face
+safetensors folders, HF cache snapshots), pick one from a numbered
+terminal menu, and run it in ShardFit — terminal only, no GUI:
+
+```bash
+python model_launcher.py
+# or, if installed:
+shardfit-launch
+```
+
+Extra scan folders can be added with `SHARDFIT_SCAN_DIRS` (OS path
+separator separated, e.g. `SHARDFIT_SCAN_DIRS="D:\models;E:\ai"`).
+Split GGUF parts are grouped into one entry; incomplete splits are
+flagged before launch. GGUF models run through the llama.cpp backend
+(`llama-cpp-python`), including split files larger than RAM/VRAM
+(mmap-streamed — correct output, slow tok/s for very large models).
+
 ### Interactive chat example
 
 ```
